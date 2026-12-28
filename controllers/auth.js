@@ -32,12 +32,23 @@ function extractToken(req) {
   return parseCookies(req.headers.cookie)[COOKIE_NAME] || null;
 }
 
-function buildCookie(token, maxAgeSeconds) {
-  const parts = [`${COOKIE_NAME}=${encodeURIComponent(token)}`, 'HttpOnly', 'Path=/', 'SameSite=Lax'];
+function isHttpsRequest(req) {
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase();
+  return proto === 'https' || Boolean(req?.socket?.encrypted) || process.env.NODE_ENV === 'production';
+}
+
+function buildCookie(token, maxAgeSeconds, req) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
   if (typeof maxAgeSeconds === 'number') {
     parts.push(`Max-Age=${maxAgeSeconds}`);
   }
-  if (process.env.NODE_ENV === 'production') {
+  if (secure) {
     parts.push('Secure');
   }
   return parts.join('; ');
@@ -72,7 +83,7 @@ async function auth(req, res, action, db) {
     if (payload?.jti) {
       await db.session.deleteMany({ where: { tokenHash: digest(payload.jti) } });
     }
-    return send(200, { ok: true }, { 'Set-Cookie': buildCookie('', 0) });
+    return send(200, { ok: true }, { 'Set-Cookie': buildCookie('', 0, req) });
   }
 
   if (action === 'profile') {
@@ -199,7 +210,7 @@ async function auth(req, res, action, db) {
   });
 
   const remember = body.remember !== false;
-  const cookieHeader = buildCookie(token, remember ? jwtTtlSeconds : undefined);
+  const cookieHeader = buildCookie(token, remember ? jwtTtlSeconds : undefined, req);
   send(200, { user: { id, name, email, role, permissions }, token, expiresAt: session.expiresAt }, { 'Set-Cookie': cookieHeader });
 }
 

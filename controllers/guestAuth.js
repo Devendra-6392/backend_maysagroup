@@ -42,12 +42,23 @@ function extractGuestToken(req) {
   return parseCookies(req.headers.cookie)[GUEST_COOKIE_NAME] || null;
 }
 
-function buildGuestCookie(token, maxAgeSeconds) {
-  const parts = [`${GUEST_COOKIE_NAME}=${encodeURIComponent(token)}`, 'HttpOnly', 'Path=/', 'SameSite=Lax'];
+function isHttpsRequest(req) {
+  const proto = String(req?.headers?.['x-forwarded-proto'] || '').toLowerCase();
+  return proto === 'https' || Boolean(req?.socket?.encrypted) || process.env.NODE_ENV === 'production';
+}
+
+function buildGuestCookie(token, maxAgeSeconds, req) {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${GUEST_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'HttpOnly',
+    'Path=/',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
   if (typeof maxAgeSeconds === 'number') {
     parts.push(`Max-Age=${maxAgeSeconds}`);
   }
-  if (process.env.NODE_ENV === 'production') {
+  if (secure) {
     parts.push('Secure');
   }
   return parts.join('; ');
@@ -80,7 +91,7 @@ async function handleGuestAuth(req, res, action, db) {
     if (payload?.jti) {
       await db.guestSession.deleteMany({ where: { tokenHash: digest(payload.jti) } });
     }
-    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildGuestCookie('', 0) });
+    return sendJson(res, 200, { ok: true }, { 'Set-Cookie': buildGuestCookie('', 0, req) });
   }
 
   if (action === 'profile' && req.method === 'PUT') {
@@ -160,7 +171,7 @@ async function handleGuestAuth(req, res, action, db) {
         res,
         201,
         { guest, token, expiresAt },
-        { 'Set-Cookie': buildGuestCookie(token, GUEST_TTL_SECONDS) }
+        { 'Set-Cookie': buildGuestCookie(token, GUEST_TTL_SECONDS, req) }
       );
     } catch (error) {
       if (error.code === 'P2002') return sendJson(res, 409, { error: 'An account with this email already exists' });
@@ -188,7 +199,7 @@ async function handleGuestAuth(req, res, action, db) {
       res,
       200,
       { guest: safeGuest, token, expiresAt },
-      { 'Set-Cookie': buildGuestCookie(token, GUEST_TTL_SECONDS) }
+      { 'Set-Cookie': buildGuestCookie(token, GUEST_TTL_SECONDS, req) }
     );
   }
 
