@@ -1,0 +1,24 @@
+model Faq {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  question     String
+  answer       String
+  category     String   @default("general") // e.g., "general", "booking", "cancellation"
+  displayOrder Int      @default(0) @map("display_order")
+  isPublished  Boolean  @default(true) @map("is_published")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([isPublished, displayOrder])
+  @@map("faqs")
+  @@schema("catalog")
+}
+
+model SiteSetting {
+  key         String   @id // e.g., "tax_percent", "support_email", "support_phone", "default_currency"
+  value       String
+  description String?
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("site_settings")
+  @@schema("catalog")
+}

@@ -1,0 +1,36 @@
+model GuestUser {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  firstName    String?   @map("first_name")
+  lastName     String?   @map("last_name")
+  email        String    @unique
+  phone        String?
+  avatarUrl    String?   @map("avatar_url")
+  isVerified   Boolean   @default(false) @map("is_verified")
+  isActive     Boolean   @default(true) @map("is_active")
+  passwordHash String    @map("password_hash")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  sessions      GuestSession[]
+  bookings      Booking[]
+  wishlists     Wishlist[]
+  reviews       Review[]
+  conversations Conversation[]
+  messages      Message[]      @relation("GuestMessages")
+  notifications Notification[] @relation("GuestNotifications")
+
+  @@index([isActive])
+  @@map("guest_users")
+  @@schema("authentication")
+}
+
+model GuestSession {
+  tokenHash   String    @id @map("token_hash")
+  guestUserId String    @map("guest_user_id") @db.Uuid
+  expiresAt   DateTime  @default(dbgenerated("(now() + '7 days'::interval)")) @map("expires_at") @db.Timestamptz(6)
+  guestUser   GuestUser @relation(fields: [guestUserId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([expiresAt], map: "guest_sessions_expiry")
+  @@map("guest_sessions")
+  @@schema("authentication")
+}

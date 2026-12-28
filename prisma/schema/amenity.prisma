@@ -1,0 +1,38 @@
+enum AmenityGroup {
+  ESSENTIALS
+  KITCHEN_DINING
+  BATHROOM
+  COMFORT
+  SAFETY
+  ACCESSIBILITY
+
+  @@schema("catalog")
+}
+
+model Amenity {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String            @unique
+  slug         String            @unique
+  group        AmenityGroup      @default(ESSENTIALS)
+  icon         String?
+  displayOrder Int               @default(0) @map("display_order")
+  isActive     Boolean           @default(true) @map("is_active")
+  createdAt    DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+  properties   PropertyAmenity[]
+
+  @@index([group, isActive, displayOrder])
+  @@map("amenities")
+  @@schema("catalog")
+}
+
+model PropertyAmenity {
+  propertyId String   @map("property_id") @db.Uuid
+  amenityId  String   @map("amenity_id") @db.Uuid
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  amenity    Amenity  @relation(fields: [amenityId], references: [id], onDelete: Cascade)
+
+  @@id([propertyId, amenityId])
+  @@map("property_amenities")
+  @@schema("catalog")
+}

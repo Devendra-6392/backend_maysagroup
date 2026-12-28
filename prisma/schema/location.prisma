@@ -1,0 +1,21 @@
+model Location {
+  id             String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name           String     @unique
+  slug           String     @unique
+  city           String     @default("London")
+  postcodePrefix String?    @map("postcode_prefix")
+  description    String?
+  icon           String?
+  heroImageUrl   String?    @map("hero_image_url")
+  latitude       Decimal?   @db.Decimal(9, 6)
+  longitude      Decimal?   @db.Decimal(9, 6)
+  displayOrder   Int        @default(0) @map("display_order")
+  isActive       Boolean    @default(true) @map("is_active")
+  createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
+  properties     Property[]
+
+  @@index([isActive, displayOrder])
+  @@map("locations")
+  @@schema("catalog")
+}

@@ -1,0 +1,122 @@
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CHECKED_IN
+  COMPLETED
+  CANCELLED
+  REFUNDED
+
+  @@schema("booking")
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+
+  @@schema("booking")
+}
+
+enum PaymentProvider {
+  STRIPE
+  BANK_TRANSFER
+  CASH
+
+  @@schema("booking")
+}
+
+model PromoCode {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code             String    @unique
+  description      String?
+  discountPercent  Int?      @map("discount_percent")
+  discountPence    Int?      @map("discount_pence")
+  minNights        Int?      @map("min_nights")
+  maxUses          Int?      @map("max_uses")
+  usedCount        Int       @default(0) @map("used_count")
+  validFrom        DateTime? @map("valid_from") @db.Timestamptz(6)
+  validUntil       DateTime? @map("valid_until") @db.Timestamptz(6)
+  isActive         Boolean   @default(true) @map("is_active")
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  bookings         Booking[]
+
+  @@map("promo_codes")
+  @@schema("booking")
+}
+
+model Booking {
+  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingCode        String        @unique @map("booking_code") // e.g., "LDS-2026-0042"
+  propertyId         String        @map("property_id") @db.Uuid
+  guestUserId        String?       @map("guest_user_id") @db.Uuid
+  promoCodeId        String?       @map("promo_code_id") @db.Uuid
+
+  // Guest Snapshot (supports guest checkout & historical accuracy)
+  guestName          String        @map("guest_name")
+  guestEmail         String        @map("guest_email")
+  guestPhone         String?       @map("guest_phone")
+
+  // Stay Dates & Guests
+  checkIn            DateTime      @map("check_in") @db.Date
+  checkOut           DateTime      @map("check_out") @db.Date
+  nights             Int
+  adults             Int           @default(1)
+  children           Int           @default(0)
+  infants            Int           @default(0)
+
+  // Price Breakdown Snapshot (GBP pence)
+  nightlyRatePence   Int           @map("nightly_rate_pence")
+  subtotalPence      Int           @map("subtotal_pence")
+  cleaningFeePence   Int           @default(0) @map("cleaning_fee_pence")
+  discountPence      Int           @default(0) @map("discount_pence")
+  taxPence           Int           @default(0) @map("tax_pence")
+  totalPence         Int           @map("total_pence")
+  currency           String        @default("GBP") @db.Char(3)
+
+  // Status & Notes
+  status             BookingStatus @default(PENDING)
+  specialRequests    String?       @map("special_requests")
+  cancellationReason String?       @map("cancellation_reason")
+  cancelledAt        DateTime?     @map("cancelled_at") @db.Timestamptz(6)
+
+  // Relations
+  property           Property      @relation(fields: [propertyId], references: [id])
+  guestUser          GuestUser?    @relation(fields: [guestUserId], references: [id], onDelete: SetNull)
+  promoCode          PromoCode?    @relation(fields: [promoCodeId], references: [id], onDelete: SetNull)
+  payments           Payment[]
+  blockedDates       PropertyAvailability[]
+  review             Review?
+  conversations      Conversation[]
+
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([propertyId, checkIn, checkOut, status])
+  @@index([guestUserId, status])
+  @@index([guestEmail])
+  @@map("bookings")
+  @@schema("booking")
+}
+
+model Payment {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  bookingId           String          @map("booking_id") @db.Uuid
+  provider            PaymentProvider @default(STRIPE)
+  providerIntentId    String?         @unique @map("provider_intent_id")
+  amountPence         Int             @map("amount_pence")
+  refundedAmountPence Int             @default(0) @map("refunded_amount_pence")
+  currency            String          @default("GBP") @db.Char(3)
+  status              PaymentStatus   @default(PENDING)
+  paidAt              DateTime?       @map("paid_at") @db.Timestamptz(6)
+  createdAt           DateTime        @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime        @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  booking             Booking         @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@index([bookingId, status])
+  @@map("payments")
+  @@schema("booking")
+}

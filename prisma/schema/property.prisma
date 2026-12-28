@@ -1,0 +1,151 @@
+enum PropertyStatus {
+  DRAFT
+  PUBLISHED
+  MAINTENANCE
+  ARCHIVED
+
+  @@schema("catalog")
+}
+
+enum RoomTag {
+  EXTERIOR
+  LIVING_ROOM
+  BEDROOM
+  KITCHEN
+  BATHROOM
+  OTHER
+
+  @@schema("catalog")
+}
+
+model Property {
+  id                   String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug                 String            @unique
+  title                String
+  shortTitle           String            @map("short_title")
+  summary              String?
+  description          String[]
+  badge                String?
+
+  // Address & Map
+  addressLine1         String            @map("address_line1")
+  addressLine2         String?           @map("address_line2")
+  postcode             String
+  latitude             Decimal?          @db.Decimal(9, 6)
+  longitude            Decimal?          @db.Decimal(9, 6)
+
+  // Capacity & Specs
+  maxGuests            Int               @map("max_guests")
+  bedrooms             Int
+  beds                 Int
+  baths                Decimal           @db.Decimal(3, 1)
+  areaSqm              Int?              @map("area_sqm")
+
+  // Pricing (stored in minor units: pence for GBP)
+  basePricePence       Int               @map("base_price_pence")
+  weekendPricePence    Int?              @map("weekend_price_pence")
+  weekendDays          Int[]             @default([5, 6]) @map("weekend_days") // 0=Sun..6=Sat (default Fri, Sat)
+  availableDays        Int[]             @default([0, 1, 2, 3, 4, 5, 6]) @map("available_days")
+  cleaningFeePence     Int               @default(0) @map("cleaning_fee_pence")
+  securityDepositPence Int               @default(0) @map("security_deposit_pence")
+  currency             String            @default("GBP") @db.Char(3)
+
+  // Stay Rules & Website Visibility Window
+  minNights            Int               @default(1) @map("min_nights")
+  maxNights            Int               @default(90) @map("max_nights")
+  checkInTime          String            @default("15:00") @map("check_in_time")
+  checkOutTime         String            @default("11:00") @map("check_out_time")
+  availableFrom        DateTime?         @map("available_from") @db.Date
+  availableUntil       DateTime?         @map("available_until") @db.Date
+  instantBook          Boolean           @default(true) @map("instant_book")
+  freeCancellation     Boolean           @default(true) @map("free_cancellation")
+
+  // Status & Ordering
+  status               PropertyStatus    @default(DRAFT)
+  isFeatured           Boolean           @default(false) @map("is_featured")
+  homeSection          String?           @map("home_section") // optional: "popular", "oxford", "marylebone"
+  defaultNights        Int               @default(4) @map("default_nights")
+  displayOrder         Int               @default(0) @map("display_order")
+
+  // Website Detail Sections
+  highlights           Json?             // [{ icon, title, description }]
+  sleepingArrangements Json?             @map("sleeping_arrangements") // [{ roomName, bedDetails, icon }]
+  houseRules           String[]          @default([]) @map("house_rules")
+
+  // Relations
+  categoryId           String            @map("category_id") @db.Uuid
+  locationId           String            @map("location_id") @db.Uuid
+  category             Category          @relation(fields: [categoryId], references: [id])
+  location             Location          @relation(fields: [locationId], references: [id])
+  images               PropertyImage[]
+  amenities            PropertyAmenity[]
+  priceRules           PropertyPriceRule[]
+  availability         PropertyAvailability[]
+  bookings             Booking[]
+  wishlists            Wishlist[]
+  reviews              Review[]
+  conversations        Conversation[]
+
+  createdAt            DateTime          @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime          @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, isFeatured, displayOrder])
+  @@index([status, availableFrom, availableUntil])
+  @@index([locationId, status])
+  @@index([categoryId, status])
+  @@index([basePricePence])
+  @@map("properties")
+  @@schema("catalog")
+}
+
+model PropertyImage {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId String   @map("property_id") @db.Uuid
+  url        String
+  caption    String?
+  roomTag    RoomTag  @default(OTHER) @map("room_tag")
+  isCover    Boolean  @default(false) @map("is_cover")
+  sortOrder  Int      @default(0) @map("sort_order")
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, sortOrder])
+  @@map("property_images")
+  @@schema("catalog")
+}
+
+model PropertyAvailability {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId         String   @map("property_id") @db.Uuid
+  date               DateTime @db.Date
+  isAvailable        Boolean  @default(true) @map("is_available")
+  priceOverridePence Int?     @map("price_override_pence")
+  minNightsOverride  Int?     @map("min_nights_override")
+  blockReason        String?  @map("block_reason")
+  bookingId          String?  @map("booking_id") @db.Uuid
+
+  property           Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  booking            Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  @@unique([propertyId, date])
+  @@index([propertyId, isAvailable, date])
+  @@map("property_availability")
+  @@schema("catalog")
+}
+
+model PropertyPriceRule {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  propertyId String   @map("property_id") @db.Uuid
+  label      String?
+  pricePence Int      @map("price_pence")
+  validFrom  DateTime @map("valid_from") @db.Date
+  validUntil DateTime @map("valid_until") @db.Date
+  daysOfWeek Int[]    @default([0, 1, 2, 3, 4, 5, 6]) @map("days_of_week") // 0=Sun..6=Sat
+  priority   Int      @default(0)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([propertyId, validFrom, validUntil])
+  @@map("property_price_rules")
+  @@schema("catalog")
+}
