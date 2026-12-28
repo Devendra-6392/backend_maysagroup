@@ -44,8 +44,8 @@ module.exports = function handleRequest(req, res, db) {
   if (req.method === 'GET' && path === '/health') return health(req, res);
 
   if ((req.method === 'POST' && ['/api/auth/signup', '/api/auth/login', '/api/auth/logout'].includes(path)) ||
-      (req.method === 'GET' && path === '/api/auth/me') ||
-      (req.method === 'PUT' && path === '/api/auth/profile')) {
+    (req.method === 'GET' && path === '/api/auth/me') ||
+    (req.method === 'PUT' && path === '/api/auth/profile')) {
     return auth(req, res, path.split('/').pop(), db).catch(error => {
       console.error('Authentication failed', error.code);
       res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -183,8 +183,8 @@ module.exports = function handleRequest(req, res, db) {
   }
 
   if ((req.method === 'POST' && ['/api/guest/auth/signup', '/api/guest/auth/login', '/api/guest/auth/logout'].includes(path)) ||
-      (req.method === 'GET' && path === '/api/guest/auth/me') ||
-      (req.method === 'PUT' && path === '/api/guest/auth/profile')) {
+    (req.method === 'GET' && path === '/api/guest/auth/me') ||
+    (req.method === 'PUT' && path === '/api/guest/auth/profile')) {
     return handleGuestAuth(req, res, path.split('/').pop(), db).catch(error => {
       const status = error.statusCode || 500;
       console.error('Guest auth error:', error.message);
@@ -287,6 +287,10 @@ module.exports = function handleRequest(req, res, db) {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: status < 500 ? error.message : 'Notifications failed' }));
     });
+  }
+  if (path === '/testing') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ message: 'Testing successful' }));
   }
 
   if (path === '/api/guests' || path.startsWith('/api/guests/')) {
