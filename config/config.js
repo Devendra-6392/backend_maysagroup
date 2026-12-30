@@ -23,4 +23,9 @@ module.exports = {
     apiSecret: process.env.CLOUDINARY_API_SECRET || '',
     uploadPreset: process.env.CLOUDINARY_UPLOAD_PRESET || '',
   },
+  stripe: {
+    publishableKey: (process.env.STRIPE_PUBLISHABLE_KEY || '').trim(),
+    secretKey: (process.env.STRIPE_SECRET_KEY || '').trim(),
+    webhookSecret: (process.env.STRIPE_WEBHOOK_SECRET || '').trim(),
+  },
 };

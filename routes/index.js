@@ -19,6 +19,7 @@ const { handleGuestChat, handleAdminChat } = require('../controllers/chat');
 const { handleAdminNotifications, handleGuestNotifications } = require('../controllers/notifications');
 const handleAiChat = require('../controllers/aiChat');
 const handleTranslate = require('../controllers/translate');
+const { handleGuestStripePayments, handleStripeWebhook } = require('../controllers/stripePayments');
 
 function setCorsHeaders(req, res) {
   const origin = req.headers.origin;
@@ -190,6 +191,25 @@ module.exports = function handleRequest(req, res, db) {
       console.error('Guest auth error:', error.message);
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: status < 500 ? error.message : 'Guest authentication unavailable' }));
+    });
+  }
+
+  if (path === '/api/webhooks/stripe') {
+    return handleStripeWebhook(req, res, db).catch(error => {
+      const status = error.statusCode || 500;
+      console.error('Stripe webhook error:', error.message);
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: status < 500 ? error.message : 'Stripe webhook failed' }));
+    });
+  }
+
+  if (path.startsWith('/api/guest/payments/')) {
+    const action = path.slice('/api/guest/payments/'.length);
+    return handleGuestStripePayments(req, res, db, action).catch(error => {
+      const status = error.statusCode || 500;
+      console.error('Stripe guest payment error:', error.message);
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: status < 500 ? error.message : 'Payment processing failed' }));
     });
   }
 

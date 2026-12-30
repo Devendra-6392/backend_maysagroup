@@ -64,7 +64,7 @@ function parseUtcDate(str) {
 }
 
 async function prepareAndCreateBooking(db, body, options = {}) {
-  const { isPublicGuest = false, authGuest = null } = options;
+  const { isPublicGuest = false, authGuest = null, deferPaymentHold = false } = options;
   const propRef = String(body.propertyId || body.propertySlug || '').trim();
   const guestName = typeof body.guestName === 'string' ? body.guestName.trim() : '';
   const guestEmail = typeof body.guestEmail === 'string' ? body.guestEmail.trim().toLowerCase() : '';
@@ -142,6 +142,27 @@ async function prepareAndCreateBooking(db, body, options = {}) {
     subtotalPence += resolved.pricePence;
   }
 
+  // Release any expired (>20 min) unpaid Stripe payment holds before checking overlap
+  const holdCutoff = new Date(Date.now() - 20 * 60 * 1000);
+  await db.booking.updateMany({
+    where: {
+      propertyId: property.id,
+      status: 'PENDING',
+      createdAt: { lt: holdCutoff },
+      payments: {
+        some: {
+          provider: 'STRIPE',
+          status: { in: ['PENDING', 'FAILED'] },
+        },
+      },
+    },
+    data: {
+      status: 'CANCELLED',
+      cancelledAt: new Date(),
+      cancellationReason: 'Unpaid Stripe payment hold expired',
+    },
+  });
+
   const conflict = await db.booking.findFirst({
     where: {
       propertyId: property.id,
@@ -186,28 +207,34 @@ async function prepareAndCreateBooking(db, body, options = {}) {
 
   const totalPence = Math.max(0, subtotalPence + cleaningFeePence - discountPence + taxPence);
 
-  const status = isPublicGuest
-    ? property.instantBook
-      ? 'CONFIRMED'
-      : 'PENDING'
-    : VALID_STATUSES.has(String(body.status || '').toUpperCase())
-      ? String(body.status).toUpperCase()
-      : 'CONFIRMED';
+  const status = deferPaymentHold
+    ? 'PENDING'
+    : isPublicGuest
+      ? property.instantBook
+        ? 'CONFIRMED'
+        : 'PENDING'
+      : VALID_STATUSES.has(String(body.status || '').toUpperCase())
+        ? String(body.status).toUpperCase()
+        : 'CONFIRMED';
 
   const requestedProvider = String(body.paymentProvider || '').toUpperCase();
-  const provider = VALID_PROVIDERS.has(requestedProvider)
-    ? requestedProvider
+  const provider = deferPaymentHold
+    ? 'STRIPE'
+    : VALID_PROVIDERS.has(requestedProvider)
+      ? requestedProvider
+      : isPublicGuest
+        ? 'STRIPE'
+        : 'BANK_TRANSFER';
+  const paymentStatus = deferPaymentHold
+    ? 'PENDING'
     : isPublicGuest
-      ? 'STRIPE'
-      : 'BANK_TRANSFER';
-  const paymentStatus = isPublicGuest
-    ? 'SUCCEEDED'
-    : VALID_PAYMENT_STATUSES.has(String(body.paymentStatus || '').toUpperCase())
-      ? String(body.paymentStatus).toUpperCase()
-      : 'SUCCEEDED';
+      ? 'SUCCEEDED'
+      : VALID_PAYMENT_STATUSES.has(String(body.paymentStatus || '').toUpperCase())
+        ? String(body.paymentStatus).toUpperCase()
+        : 'SUCCEEDED';
 
   const booking = await db.$transaction(async tx => {
-    if (promoId) {
+    if (promoId && !deferPaymentHold) {
       await tx.promoCode.update({
         where: { id: promoId },
         data: { usedCount: { increment: 1 } },
@@ -420,3 +447,5 @@ async function handleGuestBookings(req, res, db, tail) {
 
 module.exports = handleBookings;
 module.exports.handleGuestBookings = handleGuestBookings;
+module.exports.prepareAndCreateBooking = prepareAndCreateBooking;
+module.exports.bookingInclude = bookingInclude;
