@@ -142,24 +142,31 @@ async function prepareAndCreateBooking(db, body, options = {}) {
     subtotalPence += resolved.pricePence;
   }
 
-  // Release any expired (>20 min) unpaid Stripe payment holds before checking overlap
+  // Release expired (>20 min) unpaid Stripe holds, or prior unpaid Stripe attempts by this same guest
   const holdCutoff = new Date(Date.now() - 20 * 60 * 1000);
+  const sameGuestMatcher = [{ guestEmail }];
+  if (authGuest?.id) {
+    sameGuestMatcher.push({ guestUserId: authGuest.id });
+  }
   await db.booking.updateMany({
     where: {
       propertyId: property.id,
       status: 'PENDING',
-      createdAt: { lt: holdCutoff },
+      OR: [{ createdAt: { lt: holdCutoff } }, ...sameGuestMatcher],
       payments: {
         some: {
           provider: 'STRIPE',
           status: { in: ['PENDING', 'FAILED'] },
+        },
+        none: {
+          status: 'SUCCEEDED',
         },
       },
     },
     data: {
       status: 'CANCELLED',
       cancelledAt: new Date(),
-      cancellationReason: 'Unpaid Stripe payment hold expired',
+      cancellationReason: 'Superseded or expired unpaid Stripe hold',
     },
   });
 
