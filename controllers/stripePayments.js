@@ -2,7 +2,12 @@ const crypto = require('node:crypto');
 const { stripe } = require('../config/config');
 const { sendJson, readJsonBody } = require('../config/http');
 const { getAuthenticatedGuest } = require('./guestAuth');
-const { prepareAndCreateBooking, bookingInclude } = require('./bookings');
+const {
+  validateAndPrepareBookingDraft,
+  generateBookingCode,
+  parseUtcDate,
+  bookingInclude,
+} = require('./bookings');
 const { createAdminNotification } = require('./notifications');
 
 const STRIPE_API_BASE = 'https://api.stripe.com/v1';
@@ -80,6 +85,33 @@ async function updatePaymentSafe(txOrDb, id, coreData, extendedData = {}) {
   }
 }
 
+async function createBookingWithPaymentSafe(tx, bookingData, corePaymentData, extendedPaymentData = {}) {
+  try {
+    return await tx.booking.create({
+      data: {
+        ...bookingData,
+        payments: {
+          create: { ...corePaymentData, ...extendedPaymentData },
+        },
+      },
+      include: bookingInclude,
+    });
+  } catch (err) {
+    if (String(err?.message || '').includes('Unknown argument')) {
+      return await tx.booking.create({
+        data: {
+          ...bookingData,
+          payments: {
+            create: corePaymentData,
+          },
+        },
+        include: bookingInclude,
+      });
+    }
+    throw err;
+  }
+}
+
 async function markBookingPaymentSucceeded(db, paymentRecord, pi) {
   const meta = extractChargeMetadata(pi);
   const wasAlreadySucceeded = paymentRecord.status === 'SUCCEEDED';
@@ -108,7 +140,7 @@ async function markBookingPaymentSucceeded(db, paymentRecord, pi) {
     });
 
     if (!wasAlreadySucceeded && existingBooking?.promoCodeId) {
-      await tx.promoCode.update({
+      await tx.promoCode.updateMany({
         where: { id: existingBooking.promoCodeId },
         data: { usedCount: { increment: 1 } },
       });
@@ -129,6 +161,195 @@ async function markBookingPaymentSucceeded(db, paymentRecord, pi) {
   });
 
   if (!wasAlreadySucceeded) {
+    const b = result.updatedBooking;
+    await createAdminNotification(db, {
+      type: 'BOOKING_CREATED',
+      title: `Paid booking ${b.bookingCode}`,
+      body: `${b.guestName} paid £${(b.totalPence / 100).toFixed(2).replace(/\.00$/, '')} via Stripe for ${b.property?.shortTitle || 'residence'}`,
+      link: '/admin/bookings',
+    }).catch(() => {});
+  }
+
+  return result;
+}
+
+async function finalizeSucceededStripePayment(db, pi, fallbackBookingCode = '') {
+  // 1. Check if Payment record already exists for this PaymentIntent (idempotent / legacy PENDING)
+  const existingPayment = await db.payment.findUnique({
+    where: { providerIntentId: pi.id },
+  });
+  if (existingPayment) {
+    if (existingPayment.status === 'SUCCEEDED') {
+      const existingBooking = await db.booking.findUnique({
+        where: { id: existingPayment.bookingId },
+        include: bookingInclude,
+      });
+      if (existingBooking) {
+        return { updatedBooking: existingBooking, updatedPayment: existingPayment };
+      }
+    }
+    return markBookingPaymentSucceeded(db, existingPayment, pi);
+  }
+
+  const piMeta = pi.metadata || {};
+  const targetCode = String(piMeta.bookingCode || fallbackBookingCode || '').trim().toUpperCase();
+
+  // 2. Fallback for legacy pre-created bookings (where booking row existed before payment)
+  if (piMeta.bookingId || (targetCode && !piMeta.propertyId)) {
+    const legacyBooking = piMeta.bookingId
+      ? await db.booking.findUnique({
+          where: { id: piMeta.bookingId },
+          include: { payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
+        })
+      : await db.booking.findUnique({
+          where: { bookingCode: targetCode },
+          include: { payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
+        });
+    const legacyPayment = legacyBooking?.payments?.[0];
+    if (legacyPayment) {
+      return markBookingPaymentSucceeded(db, legacyPayment, pi);
+    }
+  }
+
+  // 3. Pay-first flow: create CONFIRMED Booking + SUCCEEDED Payment only after Stripe succeeded
+  const propertyId = String(piMeta.propertyId || '').trim();
+  const checkIn = parseUtcDate(piMeta.checkIn);
+  const checkOut = parseUtcDate(piMeta.checkOut);
+  const guestName = String(piMeta.guestName || '').trim() || 'Guest';
+  const guestEmail = String(piMeta.guestEmail || pi.receipt_email || '').trim().toLowerCase();
+  if (!propertyId || !checkIn || !checkOut || !guestEmail) {
+    const err = new Error('Booking metadata missing on Stripe payment');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const chargeMeta = extractChargeMetadata(pi);
+  const nights = Math.max(1, Number(piMeta.nights) || Math.round((checkOut - checkIn) / (1000 * 60 * 60 * 24)));
+  const totalPence = Math.max(0, Number(piMeta.totalPence) || Number(pi.amount_received || pi.amount || 0));
+  const subtotalPence = Math.max(0, Number(piMeta.subtotalPence) || totalPence);
+  const nightlyRatePence = Math.max(0, Number(piMeta.nightlyRatePence) || Math.round(subtotalPence / nights));
+  const cleaningFeePence = Math.max(0, Number(piMeta.cleaningFeePence) || 0);
+  const discountPence = Math.max(0, Number(piMeta.discountPence) || 0);
+  const taxPence = Math.max(0, Number(piMeta.taxPence) || 0);
+  const adults = Math.max(1, Number(piMeta.adults) || 1);
+  const children = Math.max(0, Number(piMeta.children) || 0);
+  const infants = Math.max(0, Number(piMeta.infants) || 0);
+  const currency = String(piMeta.currency || pi.currency || 'GBP').toUpperCase().slice(0, 3);
+  const guestPhone = String(piMeta.guestPhone || '').trim() || null;
+  const specialRequests = String(piMeta.specialRequests || '').trim() || null;
+  const promoCodeId = String(piMeta.promoCodeId || '').trim() || null;
+  const metaGuestUserId = String(piMeta.guestUserId || '').trim() || null;
+
+  const result = await db.$transaction(async tx => {
+    const dupPayment = await tx.payment.findUnique({
+      where: { providerIntentId: pi.id },
+    });
+    if (dupPayment) {
+      const existingBooking = await tx.booking.findUnique({
+        where: { id: dupPayment.bookingId },
+        include: bookingInclude,
+      });
+      if (existingBooking) {
+        return { updatedBooking: existingBooking, updatedPayment: dupPayment, alreadyCreated: true };
+      }
+    }
+
+    const overlap = await tx.booking.findFirst({
+      where: {
+        propertyId,
+        status: { in: ['CONFIRMED', 'CHECKED_IN'] },
+        checkIn: { lt: checkOut },
+        checkOut: { gt: checkIn },
+      },
+      select: { id: true, bookingCode: true },
+    });
+    if (overlap) {
+      const err = new Error(`Property was just booked for these dates (${overlap.bookingCode}). Please contact support for refund.`);
+      err.statusCode = 409;
+      throw err;
+    }
+
+    let resolvedGuestUserId = null;
+    if (metaGuestUserId) {
+      const g = await tx.guestUser.findUnique({ where: { id: metaGuestUserId }, select: { id: true } });
+      if (g) resolvedGuestUserId = g.id;
+    } else if (guestEmail) {
+      const g = await tx.guestUser.findUnique({ where: { email: guestEmail }, select: { id: true } });
+      if (g) resolvedGuestUserId = g.id;
+    }
+
+    let resolvedPromoId = null;
+    if (promoCodeId) {
+      const updatedPromo = await tx.promoCode.updateMany({
+        where: { id: promoCodeId },
+        data: { usedCount: { increment: 1 } },
+      });
+      if (updatedPromo.count > 0) {
+        resolvedPromoId = promoCodeId;
+      }
+    }
+
+    let bookingCode = targetCode || generateBookingCode();
+    const existingCode = await tx.booking.findUnique({
+      where: { bookingCode },
+      select: { id: true },
+    });
+    if (existingCode) {
+      bookingCode = generateBookingCode();
+    }
+
+    const paidAt = pi.created ? new Date(pi.created * 1000) : new Date();
+    const createdBooking = await createBookingWithPaymentSafe(
+      tx,
+      {
+        bookingCode,
+        propertyId,
+        guestUserId: resolvedGuestUserId,
+        promoCodeId: resolvedPromoId,
+        guestName,
+        guestEmail,
+        guestPhone,
+        checkIn,
+        checkOut,
+        nights,
+        adults,
+        children,
+        infants,
+        nightlyRatePence,
+        subtotalPence,
+        cleaningFeePence,
+        discountPence,
+        taxPence,
+        totalPence,
+        currency,
+        status: 'CONFIRMED',
+        specialRequests,
+      },
+      {
+        provider: 'STRIPE',
+        providerIntentId: pi.id,
+        amountPence: totalPence,
+        currency,
+        status: 'SUCCEEDED',
+        paidAt,
+      },
+      {
+        paymentMethodType: chargeMeta.paymentMethodType,
+        cardBrand: chargeMeta.cardBrand,
+        cardLast4: chargeMeta.cardLast4,
+        receiptUrl: chargeMeta.receiptUrl,
+        failureReason: null,
+      }
+    );
+
+    return {
+      updatedBooking: createdBooking,
+      updatedPayment: createdBooking.payments?.[0] || null,
+      alreadyCreated: false,
+    };
+  });
+
+  if (!result.alreadyCreated && result.updatedBooking) {
     const b = result.updatedBooking;
     await createAdminNotification(db, {
       type: 'BOOKING_CREATED',
@@ -194,41 +415,60 @@ async function handleGuestStripePayments(req, res, db, action) {
     const authGuest = await getAuthenticatedGuest(req, db);
     const body = await readJsonBody(req);
 
-    const prepared = await prepareAndCreateBooking(db, body, {
+    const prepared = await validateAndPrepareBookingDraft(db, body, {
       isPublicGuest: true,
       authGuest,
-      deferPaymentHold: true,
     });
     if (prepared.error) {
       return sendJson(res, prepared.status, { error: prepared.error });
     }
 
-    const draftBooking = prepared.booking;
-    const draftPayment = draftBooking.payments?.[0];
-    if (!draftPayment) {
-      return sendJson(res, 500, { error: 'Draft payment record missing' });
-    }
+    const { draft } = prepared;
 
     // Stripe requires at least 30 pence for GBP; if zero total, confirm directly
-    if (draftBooking.totalPence <= 0) {
+    if (draft.totalPence <= 0) {
       const confirmed = await db.$transaction(async tx => {
-        if (draftBooking.promoCodeId) {
-          await tx.promoCode.update({
-            where: { id: draftBooking.promoCodeId },
+        if (draft.promoCodeId) {
+          await tx.promoCode.updateMany({
+            where: { id: draft.promoCodeId },
             data: { usedCount: { increment: 1 } },
           });
         }
-        await updatePaymentSafe(
+        return createBookingWithPaymentSafe(
           tx,
-          draftPayment.id,
-          { status: 'SUCCEEDED', paidAt: new Date() },
+          {
+            bookingCode: draft.bookingCode,
+            propertyId: draft.propertyId,
+            guestUserId: draft.guestUserId,
+            promoCodeId: draft.promoCodeId,
+            guestName: draft.guestName,
+            guestEmail: draft.guestEmail,
+            guestPhone: draft.guestPhone,
+            checkIn: draft.checkIn,
+            checkOut: draft.checkOut,
+            nights: draft.nights,
+            adults: draft.adults,
+            children: draft.children,
+            infants: draft.infants,
+            nightlyRatePence: draft.nightlyRatePence,
+            subtotalPence: draft.subtotalPence,
+            cleaningFeePence: draft.cleaningFeePence,
+            discountPence: draft.discountPence,
+            taxPence: draft.taxPence,
+            totalPence: 0,
+            currency: draft.currency,
+            status: 'CONFIRMED',
+            specialRequests: draft.specialRequests,
+          },
+          {
+            provider: 'STRIPE',
+            amountPence: 0,
+            currency: draft.currency,
+            status: 'SUCCEEDED',
+            paidAt: new Date(),
+          },
           { paymentMethodType: 'promo' }
         );
-        return tx.booking.update({
-          where: { id: draftBooking.id },
-          data: { status: 'CONFIRMED' },
-          include: bookingInclude,
-        });
       });
       return sendJson(res, 201, {
         freeBooking: true,
@@ -238,44 +478,42 @@ async function handleGuestStripePayments(req, res, db, action) {
 
     try {
       const pi = await stripeRequest('POST', '/payment_intents', {
-        amount: draftBooking.totalPence,
-        currency: (draftBooking.currency || 'GBP').toLowerCase(),
+        amount: draft.totalPence,
+        currency: (draft.currency || 'GBP').toLowerCase(),
         'automatic_payment_methods[enabled]': 'true',
-        receipt_email: draftBooking.guestEmail,
-        description: `Maysa Group stay ${draftBooking.bookingCode} (${draftBooking.property?.shortTitle || 'London Residence'})`,
-        'metadata[bookingId]': draftBooking.id,
-        'metadata[bookingCode]': draftBooking.bookingCode,
-        'metadata[propertySlug]': draftBooking.property?.slug || '',
-      });
-
-      await db.payment.update({
-        where: { id: draftPayment.id },
-        data: { providerIntentId: pi.id },
-      });
-
-      const refreshed = await db.booking.findUnique({
-        where: { id: draftBooking.id },
-        include: bookingInclude,
+        receipt_email: draft.guestEmail,
+        description: `Maysa Group stay ${draft.bookingCode} (${draft.property?.shortTitle || 'London Residence'})`,
+        'metadata[bookingCode]': draft.bookingCode,
+        'metadata[propertyId]': draft.propertyId,
+        'metadata[propertySlug]': draft.property?.slug || '',
+        'metadata[guestUserId]': draft.guestUserId || '',
+        'metadata[promoCodeId]': draft.promoCodeId || '',
+        'metadata[guestName]': draft.guestName.slice(0, 200),
+        'metadata[guestEmail]': draft.guestEmail.slice(0, 200),
+        'metadata[guestPhone]': (draft.guestPhone || '').slice(0, 60),
+        'metadata[checkIn]': draft.checkInIso,
+        'metadata[checkOut]': draft.checkOutIso,
+        'metadata[nights]': String(draft.nights),
+        'metadata[adults]': String(draft.adults),
+        'metadata[children]': String(draft.children),
+        'metadata[infants]': String(draft.infants),
+        'metadata[nightlyRatePence]': String(draft.nightlyRatePence),
+        'metadata[subtotalPence]': String(draft.subtotalPence),
+        'metadata[cleaningFeePence]': String(draft.cleaningFeePence),
+        'metadata[discountPence]': String(draft.discountPence),
+        'metadata[taxPence]': String(draft.taxPence),
+        'metadata[totalPence]': String(draft.totalPence),
+        'metadata[currency]': draft.currency,
+        'metadata[specialRequests]': (draft.specialRequests || '').slice(0, 450),
       });
 
       return sendJson(res, 201, {
         clientSecret: pi.client_secret,
         paymentIntentId: pi.id,
-        booking: refreshed,
+        bookingCode: draft.bookingCode,
+        totalPence: draft.totalPence,
       });
     } catch (err) {
-      await Promise.all([
-        updatePaymentSafe(db, draftPayment.id, { status: 'FAILED' }, { failureReason: err.message }),
-        db.booking.update({
-          where: { id: draftBooking.id },
-          data: {
-            status: 'CANCELLED',
-            cancelledAt: new Date(),
-            cancellationReason: `Stripe initialization failed: ${err.message}`,
-          },
-        }),
-      ]).catch(() => {});
-
       return sendJson(res, err.statusCode || 502, {
         error: err.message || 'Could not initiate Stripe payment',
       });
@@ -293,25 +531,19 @@ async function handleGuestStripePayments(req, res, db, action) {
       return sendJson(res, 400, { error: 'paymentIntentId or bookingCode is required' });
     }
 
-    let paymentRecord = paymentIntentId
-      ? await db.payment.findUnique({ where: { providerIntentId: paymentIntentId } })
-      : null;
-
-    if (!paymentRecord && bookingCode) {
+    let intentId = paymentIntentId;
+    let legacyPaymentRecord = null;
+    if (!intentId && bookingCode) {
       const bk = await db.booking.findUnique({
         where: { bookingCode },
         include: { payments: { orderBy: { createdAt: 'desc' }, take: 1 } },
       });
-      paymentRecord = bk?.payments?.[0] || null;
+      legacyPaymentRecord = bk?.payments?.[0] || null;
+      intentId = legacyPaymentRecord?.providerIntentId || '';
     }
 
-    if (!paymentRecord) {
-      return sendJson(res, 404, { error: 'Payment record not found' });
-    }
-
-    const intentId = paymentIntentId || paymentRecord.providerIntentId;
     if (!intentId) {
-      return sendJson(res, 400, { error: 'No Stripe PaymentIntent linked to this booking' });
+      return sendJson(res, 400, { error: 'Stripe paymentIntentId is required to confirm booking' });
     }
 
     const pi = await stripeRequest(
@@ -320,10 +552,10 @@ async function handleGuestStripePayments(req, res, db, action) {
     );
 
     if (pi.status === 'succeeded') {
-      const { updatedBooking, updatedPayment } = await markBookingPaymentSucceeded(
+      const { updatedBooking, updatedPayment } = await finalizeSucceededStripePayment(
         db,
-        paymentRecord,
-        pi
+        pi,
+        bookingCode
       );
       return sendJson(res, 200, {
         status: 'succeeded',
@@ -335,15 +567,14 @@ async function handleGuestStripePayments(req, res, db, action) {
     if (pi.status === 'processing') {
       return sendJson(res, 200, {
         status: 'processing',
-        booking: await db.booking.findUnique({
-          where: { id: paymentRecord.bookingId },
-          include: bookingInclude,
-        }),
+        booking: null,
       });
     }
 
-    const reason = pi.last_payment_error?.message || `Stripe status: ${pi.status}`;
-    await updatePaymentSafe(db, paymentRecord.id, { status: 'FAILED' }, { failureReason: reason });
+    const reason = pi.last_payment_error?.message || `Payment not completed (Stripe status: ${pi.status})`;
+    if (legacyPaymentRecord && legacyPaymentRecord.status !== 'SUCCEEDED') {
+      await updatePaymentSafe(db, legacyPaymentRecord.id, { status: 'FAILED' }, { failureReason: reason });
+    }
 
     return sendJson(res, 402, { error: reason, status: pi.status });
   }
@@ -421,16 +652,11 @@ async function handleStripeWebhook(req, res, db) {
 
   const obj = event?.data?.object;
   if (event?.type === 'payment_intent.succeeded' && obj?.id) {
-    const paymentRecord = await db.payment.findUnique({
-      where: { providerIntentId: obj.id },
-    });
-    if (paymentRecord) {
-      const pi = await stripeRequest(
-        'GET',
-        `/payment_intents/${encodeURIComponent(obj.id)}?expand[]=latest_charge&expand[]=payment_method`
-      ).catch(() => obj);
-      await markBookingPaymentSucceeded(db, paymentRecord, pi);
-    }
+    const pi = await stripeRequest(
+      'GET',
+      `/payment_intents/${encodeURIComponent(obj.id)}?expand[]=latest_charge&expand[]=payment_method`
+    ).catch(() => obj);
+    await finalizeSucceededStripePayment(db, pi);
   } else if (event?.type === 'payment_intent.payment_failed' && obj?.id) {
     const paymentRecord = await db.payment.findUnique({
       where: { providerIntentId: obj.id },

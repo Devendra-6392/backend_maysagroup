@@ -63,8 +63,8 @@ function parseUtcDate(str) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
-async function prepareAndCreateBooking(db, body, options = {}) {
-  const { isPublicGuest = false, authGuest = null, deferPaymentHold = false } = options;
+async function validateAndPrepareBookingDraft(db, body, options = {}) {
+  const { isPublicGuest = false, authGuest = null, includePendingHolds = true } = options;
   const propRef = String(body.propertyId || body.propertySlug || '').trim();
   const guestName = typeof body.guestName === 'string' ? body.guestName.trim() : '';
   const guestEmail = typeof body.guestEmail === 'string' ? body.guestEmail.trim().toLowerCase() : '';
@@ -142,17 +142,11 @@ async function prepareAndCreateBooking(db, body, options = {}) {
     subtotalPence += resolved.pricePence;
   }
 
-  // Release expired (>20 min) unpaid Stripe holds, or prior unpaid Stripe attempts by this same guest
-  const holdCutoff = new Date(Date.now() - 20 * 60 * 1000);
-  const sameGuestMatcher = [{ guestEmail }];
-  if (authGuest?.id) {
-    sameGuestMatcher.push({ guestUserId: authGuest.id });
-  }
+  // Cancel any leftover legacy unpaid Stripe PENDING rows on overlapping dates
   await db.booking.updateMany({
     where: {
       propertyId: property.id,
       status: 'PENDING',
-      OR: [{ createdAt: { lt: holdCutoff } }, ...sameGuestMatcher],
       payments: {
         some: {
           provider: 'STRIPE',
@@ -166,17 +160,29 @@ async function prepareAndCreateBooking(db, body, options = {}) {
     data: {
       status: 'CANCELLED',
       cancelledAt: new Date(),
-      cancellationReason: 'Superseded or expired unpaid Stripe hold',
+      cancellationReason: 'Superseded unpaid Stripe hold',
     },
   });
 
+  const conflictWhere = includePendingHolds
+    ? {
+        propertyId: property.id,
+        checkIn: { lt: checkOut },
+        checkOut: { gt: checkIn },
+        OR: [
+          { status: { in: ['CONFIRMED', 'CHECKED_IN'] } },
+          { status: 'PENDING', payments: { none: { provider: 'STRIPE' } } },
+        ],
+      }
+    : {
+        propertyId: property.id,
+        status: { in: ['CONFIRMED', 'CHECKED_IN'] },
+        checkIn: { lt: checkOut },
+        checkOut: { gt: checkIn },
+      };
+
   const conflict = await db.booking.findFirst({
-    where: {
-      propertyId: property.id,
-      status: { in: ['PENDING', 'CONFIRMED', 'CHECKED_IN'] },
-      checkIn: { lt: checkOut },
-      checkOut: { gt: checkIn },
-    },
+    where: conflictWhere,
     select: { id: true, bookingCode: true },
   });
   if (conflict) {
@@ -214,70 +220,104 @@ async function prepareAndCreateBooking(db, body, options = {}) {
 
   const totalPence = Math.max(0, subtotalPence + cleaningFeePence - discountPence + taxPence);
 
-  const status = deferPaymentHold
-    ? 'PENDING'
-    : isPublicGuest
-      ? property.instantBook
-        ? 'CONFIRMED'
-        : 'PENDING'
-      : VALID_STATUSES.has(String(body.status || '').toUpperCase())
-        ? String(body.status).toUpperCase()
-        : 'CONFIRMED';
+  return {
+    draft: {
+      bookingCode: generateBookingCode(),
+      property,
+      propertyId: property.id,
+      guestUserId: authGuest?.id || null,
+      promoCodeId: promoId,
+      guestName,
+      guestEmail,
+      guestPhone,
+      checkIn,
+      checkOut,
+      checkInIso: checkIn.toISOString().slice(0, 10),
+      checkOutIso: checkOut.toISOString().slice(0, 10),
+      nights,
+      adults: Math.max(1, Math.min(property.maxGuests, Number(body.adults) || 1)),
+      children: Math.max(0, Number(body.children) || 0),
+      infants: Math.max(0, Number(body.infants) || 0),
+      nightlyRatePence,
+      subtotalPence,
+      cleaningFeePence,
+      discountPence,
+      taxPence,
+      totalPence,
+      currency: property.currency || 'GBP',
+      specialRequests:
+        typeof body.specialRequests === 'string' ? body.specialRequests.trim() || null : null,
+    },
+  };
+}
+
+async function prepareAndCreateBooking(db, body, options = {}) {
+  const { isPublicGuest = false, authGuest = null } = options;
+  const prepared = await validateAndPrepareBookingDraft(db, body, { isPublicGuest, authGuest });
+  if (prepared.error) {
+    return { status: prepared.status, error: prepared.error };
+  }
+
+  const { draft } = prepared;
+  const { property } = draft;
+
+  const status = isPublicGuest
+    ? property.instantBook
+      ? 'CONFIRMED'
+      : 'PENDING'
+    : VALID_STATUSES.has(String(body.status || '').toUpperCase())
+      ? String(body.status).toUpperCase()
+      : 'CONFIRMED';
 
   const requestedProvider = String(body.paymentProvider || '').toUpperCase();
-  const provider = deferPaymentHold
-    ? 'STRIPE'
-    : VALID_PROVIDERS.has(requestedProvider)
-      ? requestedProvider
-      : isPublicGuest
-        ? 'STRIPE'
-        : 'BANK_TRANSFER';
-  const paymentStatus = deferPaymentHold
-    ? 'PENDING'
+  const provider = VALID_PROVIDERS.has(requestedProvider)
+    ? requestedProvider
     : isPublicGuest
-      ? 'SUCCEEDED'
-      : VALID_PAYMENT_STATUSES.has(String(body.paymentStatus || '').toUpperCase())
-        ? String(body.paymentStatus).toUpperCase()
-        : 'SUCCEEDED';
+      ? 'STRIPE'
+      : 'BANK_TRANSFER';
+  const paymentStatus = isPublicGuest
+    ? 'SUCCEEDED'
+    : VALID_PAYMENT_STATUSES.has(String(body.paymentStatus || '').toUpperCase())
+      ? String(body.paymentStatus).toUpperCase()
+      : 'SUCCEEDED';
 
   const booking = await db.$transaction(async tx => {
-    if (promoId && !deferPaymentHold) {
+    if (draft.promoCodeId) {
       await tx.promoCode.update({
-        where: { id: promoId },
+        where: { id: draft.promoCodeId },
         data: { usedCount: { increment: 1 } },
       });
     }
 
     return tx.booking.create({
       data: {
-        bookingCode: generateBookingCode(),
-        propertyId: property.id,
-        guestUserId: authGuest?.id || null,
-        promoCodeId: promoId,
-        guestName,
-        guestEmail,
-        guestPhone,
-        checkIn,
-        checkOut,
-        nights,
-        adults: Math.max(1, Math.min(property.maxGuests, Number(body.adults) || 1)),
-        children: Math.max(0, Number(body.children) || 0),
-        infants: Math.max(0, Number(body.infants) || 0),
-        nightlyRatePence,
-        subtotalPence,
-        cleaningFeePence,
-        discountPence,
-        taxPence,
-        totalPence,
-        currency: property.currency || 'GBP',
+        bookingCode: draft.bookingCode,
+        propertyId: draft.propertyId,
+        guestUserId: draft.guestUserId,
+        promoCodeId: draft.promoCodeId,
+        guestName: draft.guestName,
+        guestEmail: draft.guestEmail,
+        guestPhone: draft.guestPhone,
+        checkIn: draft.checkIn,
+        checkOut: draft.checkOut,
+        nights: draft.nights,
+        adults: draft.adults,
+        children: draft.children,
+        infants: draft.infants,
+        nightlyRatePence: draft.nightlyRatePence,
+        subtotalPence: draft.subtotalPence,
+        cleaningFeePence: draft.cleaningFeePence,
+        discountPence: draft.discountPence,
+        taxPence: draft.taxPence,
+        totalPence: draft.totalPence,
+        currency: draft.currency,
         status,
-        specialRequests:
-          typeof body.specialRequests === 'string' ? body.specialRequests.trim() || null : null,
+        specialRequests: draft.specialRequests,
         payments: {
           create: {
             provider,
-            amountPence: totalPence,
-            currency: property.currency || 'GBP',
+            amountPence: draft.totalPence,
+            currency: draft.currency,
             status: paymentStatus,
             paidAt: paymentStatus === 'SUCCEEDED' ? new Date() : null,
           },
@@ -381,7 +421,7 @@ async function handleGuestBookings(req, res, db, tail) {
       title: `New booking ${b.bookingCode}`,
       body: `${b.guestName} booked ${b.property?.shortTitle || 'residence'} (${b.nights} nights · £${(b.totalPence / 100).toFixed(0)})`,
       link: '/admin/bookings',
-    }).catch(() => {});
+    }).catch(() => { });
     return sendJson(res, 201, { booking: b });
   }
 
@@ -445,7 +485,7 @@ async function handleGuestBookings(req, res, db, tail) {
       title: `Booking cancelled (${booking.bookingCode})`,
       body: `${booking.guestName} cancelled reservation at ${booking.property?.shortTitle || 'residence'}.`,
       link: '/admin/bookings',
-    }).catch(() => {});
+    }).catch(() => { });
     return sendJson(res, 200, { booking });
   }
 
@@ -454,5 +494,8 @@ async function handleGuestBookings(req, res, db, tail) {
 
 module.exports = handleBookings;
 module.exports.handleGuestBookings = handleGuestBookings;
+module.exports.validateAndPrepareBookingDraft = validateAndPrepareBookingDraft;
 module.exports.prepareAndCreateBooking = prepareAndCreateBooking;
+module.exports.generateBookingCode = generateBookingCode;
+module.exports.parseUtcDate = parseUtcDate;
 module.exports.bookingInclude = bookingInclude;

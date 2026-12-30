@@ -207,7 +207,7 @@ module.exports = function handleRequest(req, res, db) {
     const action = path.slice('/api/guest/payments/'.length);
     return handleGuestStripePayments(req, res, db, action).catch(error => {
       const status = error.statusCode || 500;
-      console.error('Stripe guest payment error:', error.message);
+      console.error('Stripe guest payment error:', error);
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: status < 500 ? error.message : 'Payment processing failed' }));
     });
