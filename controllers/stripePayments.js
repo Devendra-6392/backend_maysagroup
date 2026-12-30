@@ -63,24 +63,44 @@ function extractChargeMetadata(pi) {
   return { paymentMethodType, cardBrand, cardLast4, receiptUrl };
 }
 
+async function updatePaymentSafe(txOrDb, id, coreData, extendedData = {}) {
+  try {
+    return await txOrDb.payment.update({
+      where: { id },
+      data: { ...coreData, ...extendedData },
+    });
+  } catch (err) {
+    if (String(err?.message || '').includes('Unknown argument')) {
+      return await txOrDb.payment.update({
+        where: { id },
+        data: coreData,
+      });
+    }
+    throw err;
+  }
+}
+
 async function markBookingPaymentSucceeded(db, paymentRecord, pi) {
   const meta = extractChargeMetadata(pi);
   const wasAlreadySucceeded = paymentRecord.status === 'SUCCEEDED';
 
   const result = await db.$transaction(async tx => {
-    const updatedPayment = await tx.payment.update({
-      where: { id: paymentRecord.id },
-      data: {
+    const updatedPayment = await updatePaymentSafe(
+      tx,
+      paymentRecord.id,
+      {
         providerIntentId: pi.id,
         status: 'SUCCEEDED',
         paidAt: paymentRecord.paidAt || new Date(),
+      },
+      {
         paymentMethodType: meta.paymentMethodType,
         cardBrand: meta.cardBrand,
         cardLast4: meta.cardLast4,
         receiptUrl: meta.receiptUrl,
         failureReason: null,
-      },
-    });
+      }
+    );
 
     const existingBooking = await tx.booking.findUnique({
       where: { id: paymentRecord.bookingId },
@@ -198,10 +218,12 @@ async function handleGuestStripePayments(req, res, db, action) {
             data: { usedCount: { increment: 1 } },
           });
         }
-        await tx.payment.update({
-          where: { id: draftPayment.id },
-          data: { status: 'SUCCEEDED', paidAt: new Date(), paymentMethodType: 'promo' },
-        });
+        await updatePaymentSafe(
+          tx,
+          draftPayment.id,
+          { status: 'SUCCEEDED', paidAt: new Date() },
+          { paymentMethodType: 'promo' }
+        );
         return tx.booking.update({
           where: { id: draftBooking.id },
           data: { status: 'CONFIRMED' },
@@ -242,11 +264,8 @@ async function handleGuestStripePayments(req, res, db, action) {
         booking: refreshed,
       });
     } catch (err) {
-      await db.$transaction([
-        db.payment.update({
-          where: { id: draftPayment.id },
-          data: { status: 'FAILED', failureReason: err.message },
-        }),
+      await Promise.all([
+        updatePaymentSafe(db, draftPayment.id, { status: 'FAILED' }, { failureReason: err.message }),
         db.booking.update({
           where: { id: draftBooking.id },
           data: {
@@ -324,10 +343,7 @@ async function handleGuestStripePayments(req, res, db, action) {
     }
 
     const reason = pi.last_payment_error?.message || `Stripe status: ${pi.status}`;
-    await db.payment.update({
-      where: { id: paymentRecord.id },
-      data: { status: 'FAILED', failureReason: reason },
-    });
+    await updatePaymentSafe(db, paymentRecord.id, { status: 'FAILED' }, { failureReason: reason });
 
     return sendJson(res, 402, { error: reason, status: pi.status });
   }
@@ -363,10 +379,7 @@ async function handleGuestStripePayments(req, res, db, action) {
     });
 
     if (paymentRecord.status !== 'SUCCEEDED') {
-      await db.payment.update({
-        where: { id: paymentRecord.id },
-        data: { status: 'FAILED', failureReason: reason },
-      });
+      await updatePaymentSafe(db, paymentRecord.id, { status: 'FAILED' }, { failureReason: reason });
     }
 
     if (existingBooking && existingBooking.status === 'PENDING') {
@@ -424,10 +437,7 @@ async function handleStripeWebhook(req, res, db) {
     });
     if (paymentRecord && paymentRecord.status !== 'SUCCEEDED') {
       const reason = obj.last_payment_error?.message || 'Stripe payment failed';
-      await db.payment.update({
-        where: { id: paymentRecord.id },
-        data: { status: 'FAILED', failureReason: reason },
-      });
+      await updatePaymentSafe(db, paymentRecord.id, { status: 'FAILED' }, { failureReason: reason });
       await db.booking.updateMany({
         where: { id: paymentRecord.bookingId, status: 'PENDING' },
         data: { status: 'CANCELLED', cancelledAt: new Date(), cancellationReason: reason },
