@@ -482,7 +482,7 @@ async function handleGuestStripePayments(req, res, db, action) {
         currency: (draft.currency || 'GBP').toLowerCase(),
         'automatic_payment_methods[enabled]': 'true',
         receipt_email: draft.guestEmail,
-        description: `Maysa Group stay ${draft.bookingCode} (${draft.property?.shortTitle || 'London Residence'})`,
+        description: `Maysa Property stay ${draft.bookingCode} (${draft.property?.shortTitle || 'London Residence'})`,
         'metadata[bookingCode]': draft.bookingCode,
         'metadata[propertyId]': draft.propertyId,
         'metadata[propertySlug]': draft.property?.slug || '',

@@ -114,7 +114,7 @@ async function findOrCreateGuestConversation(db, guestId, payload = {}) {
       subject:
         typeof subject === 'string' && subject.trim()
           ? subject.trim()
-          : 'London Direct Concierge Support',
+          : 'Maysa Property Concierge Support',
     },
     include: conversationInclude,
   });
@@ -209,7 +209,7 @@ async function postAdminMessage(db, admin, payload) {
 
   await createGuestNotification(db, conversation.guestUserId, {
     type: 'NEW_MESSAGE',
-    title: `Concierge replied (${admin.name || 'London Direct Desk'})`,
+    title: `Concierge replied (${admin.name || 'Maysa Property Desk'})`,
     body: body.length > 110 ? `${body.slice(0, 107)}...` : body,
     link: `/messages?conversationId=${conversation.id}`,
   });
@@ -231,7 +231,7 @@ async function handleGuestChat(req, res, db, tail) {
     });
     if (conversations.length === 0) {
       const welcomeConv = await findOrCreateGuestConversation(db, guest.id, {
-        subject: 'London Direct Concierge Support',
+        subject: 'Maysa Property Concierge Support',
       });
       conversations = [welcomeConv];
     }

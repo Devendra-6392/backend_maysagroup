@@ -49,7 +49,7 @@ model PromoCode {
 
 model Booking {
   id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  bookingCode        String        @unique @map("booking_code") // e.g., "LDS-2026-0042"
+  bookingCode        String        @unique @map("booking_code") // e.g., "MYP-2026-0042"
   propertyId         String        @map("property_id") @db.Uuid
   guestUserId        String?       @map("guest_user_id") @db.Uuid
   promoCodeId        String?       @map("promo_code_id") @db.Uuid

@@ -52,7 +52,7 @@ const bookingInclude = {
 function generateBookingCode() {
   const year = new Date().getFullYear();
   const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-  return `LDS-${year}-${suffix}`;
+  return `MYP-${year}-${suffix}`;
 }
 
 function parseUtcDate(str) {
@@ -440,8 +440,15 @@ async function handleGuestBookings(req, res, db, tail) {
   }
 
   if (req.method === 'GET' && tail && !tail.includes('/')) {
-    const where = UUID_RE.test(tail) ? { id: tail } : { bookingCode: tail.toUpperCase() };
-    const booking = await db.booking.findUnique({ where, include: bookingInclude });
+    const normalized = UUID_RE.test(tail) ? tail : tail.toUpperCase();
+    const where = UUID_RE.test(normalized) ? { id: normalized } : { bookingCode: normalized };
+    let booking = await db.booking.findUnique({ where, include: bookingInclude });
+    if (!booking && !UUID_RE.test(normalized) && normalized.startsWith('LDS-')) {
+      booking = await db.booking.findUnique({
+        where: { bookingCode: `MYP-${normalized.slice(4)}` },
+        include: bookingInclude,
+      });
+    }
     if (!booking) return sendJson(res, 404, { error: 'Booking not found' });
     return sendJson(res, 200, { booking });
   }
