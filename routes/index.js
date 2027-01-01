@@ -218,7 +218,7 @@ module.exports = function handleRequest(req, res, db) {
       const status = error.statusCode || 500;
       console.error('AI chat error:', error.message);
       res.writeHead(status, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: status < 500 ? error.message : 'Jessica concierge is currently unavailable' }));
+      res.end(JSON.stringify({ error: status < 500 ? error.message : 'Orion concierge is currently unavailable' }));
     });
   }
 
